@@ -230,7 +230,7 @@ void execution(SOCKET server_socket) {
             rand() % (max_number - min_number + 1);
 
         printf("\n=================================\n");
-        printf("        NIEUWE WEDSTRIJD\n");
+        printf("              START!\n");
         printf("=================================\n");
 
         printf("Het geheime getal is gekozen.\n");

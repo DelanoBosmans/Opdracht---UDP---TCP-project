@@ -6,6 +6,7 @@
 	#include <unistd.h> //for close
 	#include <stdlib.h> //for exit
 	#include <string.h> //for memset
+	#include <stdint.h>
 	void OSInit( void )
 	{
 		WSADATA wsaData;
@@ -36,6 +37,15 @@
 	void OSCleanup( void ) {}
 #endif
 
+#define PORT "24042"
+#define INITIAL_TIME 20
+#define MIN_TIME 5
+#define TIME_DECREASE 2
+
+int random_number = 0;
+int gok =0;
+int min_number = 0;
+int max_number = 0;
 int initialization();
 int connection( int internet_socket );
 void execution( int internet_socket );
@@ -77,14 +87,13 @@ int main( int argc, char * argv[] )
 
 int initialization()
 {
-	//Step 1.1
 	struct addrinfo internet_address_setup;
 	struct addrinfo * internet_address_result;
 	memset( &internet_address_setup, 0, sizeof internet_address_setup );
 	internet_address_setup.ai_family = AF_INET;
 	internet_address_setup.ai_socktype = SOCK_STREAM;
 	internet_address_setup.ai_flags = AI_PASSIVE;
-	int getaddrinfo_return = getaddrinfo( NULL, "24042", &internet_address_setup, &internet_address_result );
+	int getaddrinfo_return = getaddrinfo( NULL, PORT, &internet_address_setup, &internet_address_result );
 	if( getaddrinfo_return != 0 )
 	{
 		fprintf( stderr, "getaddrinfo: %s\n", gai_strerror( getaddrinfo_return ) );
@@ -95,7 +104,6 @@ int initialization()
 	struct addrinfo * internet_address_result_iterator = internet_address_result;
 	while( internet_address_result_iterator != NULL )
 	{
-		//Step 1.2
 		internet_socket = socket( internet_address_result_iterator->ai_family, internet_address_result_iterator->ai_socktype, internet_address_result_iterator->ai_protocol );
 		if( internet_socket == -1 )
 		{
@@ -103,7 +111,6 @@ int initialization()
 		}
 		else
 		{
-			//Step 1.3
 			int bind_return = bind( internet_socket, internet_address_result_iterator->ai_addr, internet_address_result_iterator->ai_addrlen );
 			if( bind_return == -1 )
 			{
@@ -112,7 +119,6 @@ int initialization()
 			}
 			else
 			{
-				//Step 1.4
 				int listen_return = listen( internet_socket, 1 );
 				if( listen_return == -1 )
 				{
@@ -141,7 +147,6 @@ int initialization()
 
 int connection( int internet_socket )
 {
-	//Step 2.1
 	struct sockaddr_storage client_internet_address;
 	socklen_t client_internet_address_length = sizeof client_internet_address;
 	int client_socket = accept( internet_socket, (struct sockaddr *) &client_internet_address, &client_internet_address_length );
@@ -156,26 +161,32 @@ int connection( int internet_socket )
 
 void execution( int internet_socket )
 {
-	//Step 3.1
-	int number_of_bytes_received = 0;
-	char buffer[1000];
-	number_of_bytes_received = recv( internet_socket, buffer, ( sizeof buffer ) - 1, 0 );
-	if( number_of_bytes_received == -1 )
-	{
-		perror( "recv" );
-	}
-	else
-	{
-		buffer[number_of_bytes_received] = '\0';
-		printf( "Received : %s\n", buffer );
-	}
+	uint32_t network_guess;
+    uint32_t guess;
 
-	//Step 3.2
-	int number_of_bytes_send = 0;
-	number_of_bytes_send = send( internet_socket, "Hello TCP world!", 16, 0 );
-	if( number_of_bytes_send == -1 )
+    int number_of_bytes_received = 0;
+
+	while(1)
 	{
-		perror( "send" );
+
+	secret_number = min_number +
+            rand() % (max_number - min_number + 1);
+
+        printf("\n=================================\n");
+        printf("          HOGER/LAGER\n");
+        printf("=================================\n");
+
+    // Hier komt je omzetting met ntohl()
+
+    // Step 3.2: Compare integers
+    // Hier komt je Hoger/Lager-logica
+
+    // Step 3.3: Send result
+    uint32_t network_result;
+
+    int number_of_bytes_send = 0;
+
+    // Hier komt je send-logica
 	}
 }
 
