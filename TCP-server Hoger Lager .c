@@ -1,285 +1,260 @@
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 #include <stdint.h>
 #include <inttypes.h>
+#include <string.h>
 #include <time.h>
+#include <limits.h>
+#include <signal.h>
 
 #ifdef _WIN32
 
-    #ifndef _WIN32_WINNT
-        #define _WIN32_WINNT 0x0601
-    #endif
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601
+#endif
 
-    #include <winsock2.h>
-    #include <ws2tcpip.h>
+#include <winsock2.h>
+#include <ws2tcpip.h>
 
-    typedef SOCKET socket_t;
+typedef SOCKET socket_t;
 
-    #define INVALID_SOCKET_VALUE INVALID_SOCKET
-    #define SOCKET_ERROR_VALUE SOCKET_ERROR
-    #define CLOSE_SOCKET closesocket
-    #define SHUTDOWN_BOTH SD_BOTH
+#define CLOSE_SOCKET closesocket
+#define INVALID_SOCKET_VALUE INVALID_SOCKET
 
-    void OSInit(void)
+void OSInit(void)
+{
+    WSADATA wsaData;
+    int error = WSAStartup(MAKEWORD(2, 2), &wsaData);
+
+    if (error != 0)
     {
-        WSADATA wsaData;
-
-        int WSAError = WSAStartup(MAKEWORD(2, 2), &wsaData);
-
-        if (WSAError != 0)
-        {
-            fprintf(stderr, "WSAStartup error = %d\n", WSAError);
-            exit(EXIT_FAILURE);
-        }
+        fprintf(stderr, "WSAStartup error: %d\n", error);
+        exit(EXIT_FAILURE);
     }
+}
 
-    void OSCleanup(void)
-    {
-        WSACleanup();
-    }
+void OSCleanup(void)
+{
+    WSACleanup();
+}
+
+void report_socket_error(const char *message)
+{
+    fprintf(stderr, "%s: WSA error = %d\n",
+            message, WSAGetLastError());
+}
 
 #else
 
-    #include <sys/socket.h>
-    #include <sys/types.h>
-    #include <netdb.h>
-    #include <netinet/in.h>
-    #include <arpa/inet.h>
-    #include <unistd.h>
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <unistd.h>
 
-    typedef int socket_t;
+typedef int socket_t;
 
-    #define INVALID_SOCKET_VALUE (-1)
-    #define SOCKET_ERROR_VALUE (-1)
-    #define CLOSE_SOCKET close
-    #define SHUTDOWN_BOTH SHUT_RDWR
+#define CLOSE_SOCKET close
+#define INVALID_SOCKET_VALUE (-1)
 
-    void OSInit(void) {}
-    void OSCleanup(void) {}
+void OSInit(void)
+{
+    signal(SIGPIPE, SIG_IGN);
+}
+
+void OSCleanup(void)
+{
+}
+
+void report_socket_error(const char *message)
+{
+    perror(message);
+}
 
 #endif
 
-
-// Constants
 #define PORT "24042"
 
-
-// Game variables
-int32_t min_number = 0;
-int32_t max_number = 0;
-int32_t random_number = 0;
+int32_t min_number;
+int32_t max_number;
+int32_t random_number;
 
 
-// Function declarations
-socket_t initialization(void);
-socket_t connection(socket_t internet_socket);
-
-void execution(socket_t client_socket);
-
-void cleanup(
-    socket_t internet_socket,
-    socket_t client_socket
-);
-
-int receive_all(socket_t socket, void *buffer, size_t length);
-int send_all(socket_t socket, const void *buffer, size_t length);
-
-void report_socket_error(const char *message);
-
-int32_t generate_random_number(int32_t minimum, int32_t maximum);
-
-
-// Main
-int main(void)
+int send_all(socket_t client_socket,
+             const char *data,
+             size_t length)
 {
-    // Initialization
-    OSInit();
+    size_t total = 0;
 
-    srand((unsigned int)time(NULL));
-
-    // Ask for game settings
-    printf("=================================\n");
-    printf("          HOGER/LAGER\n");
-    printf("=================================\n\n");
-
-    printf("Geef het minimum getal: ");
-
-    if (scanf("%" SCNd32, &min_number) != 1)
+    while (total < length)
     {
-        fprintf(stderr, "Ongeldige invoer.\n");
-        OSCleanup();
-        return EXIT_FAILURE;
+        int sent = send(client_socket,
+                        data + total,
+                        (int)(length - total),
+                        0);
+
+        if (sent <= 0)
+        {
+            report_socket_error("send");
+            return -1;
+        }
+
+        total += sent;
     }
 
-    printf("Geef het maximum getal: ");
-
-    if (scanf("%" SCNd32, &max_number) != 1)
-    {
-        fprintf(stderr, "Ongeldige invoer.\n");
-        OSCleanup();
-        return EXIT_FAILURE;
-    }
-
-    if (min_number >= max_number)
-    {
-        fprintf(stderr, "Minimum moet kleiner zijn dan maximum.\n");
-        OSCleanup();
-        return EXIT_FAILURE;
-    }
-
-    // Create server
-    socket_t internet_socket = initialization();
-
-    // Accept client connection
-    socket_t client_socket = connection(internet_socket);
-
-    // Execute game
-    execution(client_socket);
-
-    // Cleanup
-    cleanup(internet_socket, client_socket);
-
-    OSCleanup();
-
-    return EXIT_SUCCESS;
+    return 0;
 }
 
 
-// Initialize TCP server
-socket_t initialization(void)
+/* Ontvang een ASCII-getal */
+int receive_guess(socket_t client_socket, int32_t *guess)
 {
-    struct addrinfo internet_address_setup;
-    struct addrinfo *internet_address_result;
+    char buffer[32];
+    int i = 0;
+    char c;
 
-    memset(&internet_address_setup, 0, sizeof internet_address_setup);
-
-    internet_address_setup.ai_family = AF_INET;
-    internet_address_setup.ai_socktype = SOCK_STREAM;
-    internet_address_setup.ai_flags = AI_PASSIVE;
-
-    int getaddrinfo_return = getaddrinfo(
-        NULL,
-        PORT,
-        &internet_address_setup,
-        &internet_address_result
-    );
-
-    if (getaddrinfo_return != 0)
+    while (i < (int)sizeof(buffer) - 1)
     {
-        fprintf(stderr, "getaddrinfo error: %d\n", getaddrinfo_return);
-        exit(EXIT_FAILURE);
+        int received = recv(client_socket, &c, 1, 0);
+
+        if (received <= 0)
+        {
+            if (received == 0)
+                printf("Client disconnected.\n");
+            else
+                report_socket_error("recv");
+
+            return 0;
+        }
+
+        if ((c == '\r' || c == '\n') && i == 0)
+            continue;
+
+        if (c == '\r' || c == '\n')
+            break;
+
+        buffer[i++] = c;
     }
 
-    socket_t internet_socket = INVALID_SOCKET_VALUE;
+    buffer[i] = '\0';
 
-    struct addrinfo *iterator = internet_address_result;
+    if (i == 0)
+        return -1;
 
-    while (iterator != NULL)
+    char *endptr;
+    long value = strtol(buffer, &endptr, 10);
+
+    if (endptr == buffer ||
+        *endptr != '\0' ||
+        value < INT32_MIN ||
+        value > INT32_MAX)
     {
-        // Create socket
-        internet_socket = socket(
+        printf("Invalid guess: %s\n", buffer);
+        return -1;
+    }
+
+    *guess = (int32_t)value;
+
+    printf("Received guess: %" PRId32 "\n", *guess);
+
+    return 1;
+}
+
+
+/* Genereer een nieuw geheim getal */
+void generate_random_number(void)
+{
+    int64_t range = (int64_t)max_number -
+                    (int64_t)min_number + 1;
+
+    random_number = min_number +
+                    (int32_t)((uint64_t)rand() % range);
+
+    printf("\nNieuw geheim getal gegenereerd!\n");
+}
+
+
+/* Start de server */
+socket_t initialization(void)
+{
+    struct addrinfo hints;
+    struct addrinfo *result;
+    struct addrinfo *iterator;
+
+    socket_t server_socket = INVALID_SOCKET_VALUE;
+
+    memset(&hints, 0, sizeof(hints));
+
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+    hints.ai_flags = AI_PASSIVE;
+
+    int error = getaddrinfo(NULL, PORT, &hints, &result);
+
+    if (error != 0)
+    {
+        fprintf(stderr, "getaddrinfo failed: %d\n", error);
+        return INVALID_SOCKET_VALUE;
+    }
+
+    for (iterator = result;
+         iterator != NULL;
+         iterator = iterator->ai_next)
+    {
+        server_socket = socket(
             iterator->ai_family,
             iterator->ai_socktype,
             iterator->ai_protocol
         );
 
-        if (internet_socket == INVALID_SOCKET_VALUE)
-        {
-            report_socket_error("socket");
-        }
-        else
-        {
-            // Allow address reuse
-            int reuse = 1;
+        if (server_socket == INVALID_SOCKET_VALUE)
+            continue;
 
-            if (setsockopt(
-                internet_socket,
-                SOL_SOCKET,
-                SO_REUSEADDR,
-                (const char *)&reuse,
-                sizeof(reuse)
-            ) == SOCKET_ERROR_VALUE)
-            {
-                report_socket_error("setsockopt");
-            }
+        if (bind(server_socket,
+                 iterator->ai_addr,
+                 (int)iterator->ai_addrlen) == 0)
+            break;
 
-            // Bind socket
-            int bind_return = bind(
-                internet_socket,
-                iterator->ai_addr,
-                (int)iterator->ai_addrlen
-            );
-
-            if (bind_return == SOCKET_ERROR_VALUE)
-            {
-                report_socket_error("bind");
-
-                CLOSE_SOCKET(internet_socket);
-                internet_socket = INVALID_SOCKET_VALUE;
-            }
-            else
-            {
-                // Listen for connections
-                int listen_return = listen(internet_socket, 1);
-
-                if (listen_return == SOCKET_ERROR_VALUE)
-                {
-                    report_socket_error("listen");
-
-                    CLOSE_SOCKET(internet_socket);
-                    internet_socket = INVALID_SOCKET_VALUE;
-                }
-                else
-                {
-                    break;
-                }
-            }
-        }
-
-        iterator = iterator->ai_next;
+        CLOSE_SOCKET(server_socket);
+        server_socket = INVALID_SOCKET_VALUE;
     }
 
-    freeaddrinfo(internet_address_result);
+    freeaddrinfo(result);
 
-    if (internet_socket == INVALID_SOCKET_VALUE)
+    if (server_socket == INVALID_SOCKET_VALUE)
     {
-        fprintf(stderr, "No valid socket address found.\n");
-        exit(EXIT_FAILURE);
+        report_socket_error("bind");
+        return INVALID_SOCKET_VALUE;
     }
 
-    printf("\nServer is listening on port %s...\n", PORT);
+    if (listen(server_socket, 1) == SOCKET_ERROR)
+    {
+        report_socket_error("listen");
+        CLOSE_SOCKET(server_socket);
+        return INVALID_SOCKET_VALUE;
+    }
 
-    return internet_socket;
+    printf("Server listening on port %s...\n", PORT);
+
+    return server_socket;
 }
 
 
-// Accept client connection
-socket_t connection(socket_t internet_socket)
+/* Wacht op een client */
+socket_t connection(socket_t server_socket)
 {
-    struct sockaddr_storage client_internet_address;
-
-#ifdef _WIN32
-    int client_internet_address_length =
-        sizeof client_internet_address;
-#else
-    socklen_t client_internet_address_length =
-        sizeof client_internet_address;
-#endif
-
     socket_t client_socket = accept(
-        internet_socket,
-        (struct sockaddr *)&client_internet_address,
-        &client_internet_address_length
+        server_socket,
+        NULL,
+        NULL
     );
 
     if (client_socket == INVALID_SOCKET_VALUE)
     {
         report_socket_error("accept");
-
-        CLOSE_SOCKET(internet_socket);
-
-        exit(EXIT_FAILURE);
+        return INVALID_SOCKET_VALUE;
     }
 
     printf("Client connected!\n");
@@ -288,239 +263,146 @@ socket_t connection(socket_t internet_socket)
 }
 
 
-// Receive all bytes
-int receive_all(socket_t socket, void *buffer, size_t length)
-{
-    size_t total_received = 0;
-
-    while (total_received < length)
-    {
-        int received = recv(
-            socket,
-            (char *)buffer + total_received,
-            (int)(length - total_received),
-            0
-        );
-
-        if (received == 0)
-        {
-            if (total_received == 0)
-            {
-                return 0;
-            }
-
-            fprintf(
-                stderr,
-                "Client disconnected before sending all 4 bytes.\n"
-            );
-
-            return -1;
-        }
-
-        if (received == SOCKET_ERROR_VALUE)
-        {
-            report_socket_error("recv");
-            return -1;
-        }
-
-        total_received += (size_t)received;
-    }
-
-    return 1;
-}
-
-
-// Send all bytes
-int send_all(socket_t socket, const void *buffer, size_t length)
-{
-    size_t total_sent = 0;
-
-    while (total_sent < length)
-    {
-        int sent = send(
-            socket,
-            (const char *)buffer + total_sent,
-            (int)(length - total_sent),
-            0
-        );
-
-        if (sent == SOCKET_ERROR_VALUE)
-        {
-            report_socket_error("send");
-            return -1;
-        }
-
-        if (sent == 0)
-        {
-            return -1;
-        }
-
-        total_sent += (size_t)sent;
-    }
-
-    return 1;
-}
-
-
-// Generate random number
-int32_t generate_random_number(int32_t minimum, int32_t maximum)
-{
-    uint64_t range =
-        (uint64_t)((int64_t)maximum - minimum) + 1;
-
-    uint64_t base = (uint64_t)RAND_MAX + 1;
-    uint64_t value;
-    uint64_t space;
-    uint64_t limit;
-
-    do
-    {
-        value = 0;
-        space = 1;
-
-        while (space < range)
-        {
-            value = value * base + (unsigned int)rand();
-            space *= base;
-        }
-
-        limit = space - (space % range);
-
-    } while (value >= limit);
-
-    return (int32_t)((int64_t)minimum + (value % range));
-}
-
-
-// Game execution
+/* Speel het spel */
 void execution(socket_t client_socket)
 {
-    // Generate secret number
-    random_number = generate_random_number(
-        min_number,
-        max_number
-    );
-
-    printf("\n=================================\n");
-    printf("           START!\n");
-    printf("=================================\n");
-
     while (1)
     {
-        // Receive integer from client
-        uint32_t network_guess;
-        uint32_t host_guess;
-
-        int number_of_bytes_received = receive_all(
-            client_socket,
-            &network_guess,
-            sizeof(network_guess)
-        );
-
-        if (number_of_bytes_received == 0)
-        {
-            printf("Client disconnected.\n");
-            break;
-        }
-
-        if (number_of_bytes_received == -1)
-        {
-            break;
-        }
-
-        // Convert network-byte-order
-        host_guess = ntohl(network_guess);
-
         int32_t guess;
-        memcpy(&guess, &host_guess, sizeof(guess));
 
-        printf("Received guess: %" PRId32 "\n", guess);
+        printf("\nWachten op een gok...\n");
 
-        // Compare guess
-        int32_t result;
+        int status = receive_guess(client_socket, &guess);
+
+        if (status == 0)
+            break;
+
+        if (status < 0)
+            continue;
+
+        int32_t response;
 
         if (guess < random_number)
         {
+            response = 1;
             printf("Hoger!\n");
-            result = 1;
         }
         else if (guess > random_number)
         {
+            response = -1;
             printf("Lager!\n");
-            result = -1;
         }
         else
         {
-            printf(
-                "Correct! The number was %" PRId32 "\n",
-                random_number
-            );
-
-            result = 0;
+            response = 0;
+            printf("Correct! Je hebt het getal geraden!\n");
         }
 
-        // Send result to client
-        uint32_t host_result = (uint32_t)result;
-        uint32_t network_result = htonl(host_result);
+        char message[16];
 
-        int number_of_bytes_sent = send_all(
-            client_socket,
-            &network_result,
-            sizeof(network_result)
+        int length = snprintf(
+            message,
+            sizeof(message),
+            "%" PRId32 "\r\n",
+            response
         );
 
-        if (number_of_bytes_sent == -1)
-        {
+        if (send_all(client_socket, message, (size_t)length) < 0)
             break;
-        }
 
-        // Stop game if guess is correct
-        if (result == 0)
+        if (response == 0)
         {
-            break;
+            char answer[16];
+
+            printf("\nWil je opnieuw spelen? (j/n): ");
+
+            if (fgets(answer, sizeof(answer), stdin) == NULL)
+                break;
+
+            if (answer[0] == 'j' || answer[0] == 'J')
+            {
+                generate_random_number();
+                printf("Nieuw spel gestart!\n");
+            }
+            else
+            {
+                printf("Bedankt voor het spelen!\n");
+                break;
+            }
         }
     }
 }
 
 
-// Cleanup
-void cleanup(
-    socket_t internet_socket,
-    socket_t client_socket
-)
+/* Sluit sockets */
+void cleanup(socket_t client_socket, socket_t server_socket)
 {
-    int shutdown_return = shutdown(
-        client_socket,
-        SHUTDOWN_BOTH
-    );
+    if (client_socket != INVALID_SOCKET_VALUE)
+        CLOSE_SOCKET(client_socket);
 
-    if (shutdown_return == SOCKET_ERROR_VALUE)
-    {
-        report_socket_error("shutdown");
-    }
-
-    CLOSE_SOCKET(client_socket);
-    CLOSE_SOCKET(internet_socket);
+    if (server_socket != INVALID_SOCKET_VALUE)
+        CLOSE_SOCKET(server_socket);
 
     printf("Server closed.\n");
 }
 
 
-// Report socket errors
-void report_socket_error(const char *message)
+/* Hoofdprogramma */
+int main(void)
 {
-#ifdef _WIN32
+    socket_t server_socket;
+    socket_t client_socket = INVALID_SOCKET_VALUE;
 
-    fprintf(
-        stderr,
-        "%s: WSA error = %d\n",
-        message,
-        WSAGetLastError()
-    );
+    OSInit();
+    srand((unsigned int)time(NULL));
 
-#else
+    printf("=================================\n");
+    printf("           START!\n");
+    printf("=================================\n");
 
-    perror(message);
+    printf("Geef het minimum getal: ");
 
-#endif
+    if (scanf("%" SCNd32, &min_number) != 1)
+    {
+        printf("Ongeldige invoer.\n");
+        OSCleanup();
+        return EXIT_FAILURE;
+    }
+
+    printf("Geef het maximum getal: ");
+
+    if (scanf("%" SCNd32, &max_number) != 1 ||
+        min_number >= max_number)
+    {
+        printf("Ongeldige minimum- of maximumwaarde.\n");
+        OSCleanup();
+        return EXIT_FAILURE;
+    }
+
+    /* Verwijder de resterende newline van scanf */
+    int ch;
+    while ((ch = getchar()) != '\n' && ch != EOF)
+    {
+    }
+
+    generate_random_number();
+
+    server_socket = initialization();
+
+    if (server_socket == INVALID_SOCKET_VALUE)
+    {
+        OSCleanup();
+        return EXIT_FAILURE;
+    }
+
+    client_socket = connection(server_socket);
+
+    if (client_socket != INVALID_SOCKET_VALUE)
+        execution(client_socket);
+
+    cleanup(client_socket, server_socket);
+
+    OSCleanup();
+
+    return EXIT_SUCCESS;
 }
