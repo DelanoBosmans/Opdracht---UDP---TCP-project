@@ -1,5 +1,16 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <inttypes.h>
+#include <time.h>
+
 #ifdef _WIN32
-    #define _WIN32_WINNT _WIN32_WINNT_WIN7
+
+    #ifndef _WIN32_WINNT
+        #define _WIN32_WINNT 0x0601
+    #endif
+
     #include <winsock2.h>
     #include <ws2tcpip.h>
 
@@ -14,7 +25,7 @@
     {
         WSADATA wsaData;
 
-        int WSAError = WSAStartup(MAKEWORD(2, 0), &wsaData);
+        int WSAError = WSAStartup(MAKEWORD(2, 2), &wsaData);
 
         if (WSAError != 0)
         {
@@ -29,6 +40,7 @@
     }
 
 #else
+
     #include <sys/socket.h>
     #include <sys/types.h>
     #include <netdb.h>
@@ -48,13 +60,6 @@
 
 #endif
 
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <stdint.h>
-#include <inttypes.h>
-#include <time.h>
-
 
 // Constants
 #define PORT "24042"
@@ -70,11 +75,11 @@ int32_t random_number = 0;
 socket_t initialization(void);
 socket_t connection(socket_t internet_socket);
 
-void execution(socket_t internet_socket);
+void execution(socket_t client_socket);
 
 void cleanup(
     socket_t internet_socket,
-    socket_t client_internet_socket
+    socket_t client_socket
 );
 
 int receive_all(socket_t socket, void *buffer, size_t length);
@@ -86,13 +91,12 @@ int32_t generate_random_number(int32_t minimum, int32_t maximum);
 
 
 // Main
-int main(int argc, char *argv[])
+int main(void)
 {
     // Initialization
     OSInit();
 
     srand((unsigned int)time(NULL));
-
 
     // Ask for game settings
     printf("=================================\n");
@@ -124,21 +128,17 @@ int main(int argc, char *argv[])
         return EXIT_FAILURE;
     }
 
-
     // Create server
     socket_t internet_socket = initialization();
 
+    // Accept client connection
+    socket_t client_socket = connection(internet_socket);
 
-    // Connection
-    socket_t client_internet_socket = connection(internet_socket);
-
-
-    // Execution
-    execution(client_internet_socket);
-
+    // Execute game
+    execution(client_socket);
 
     // Cleanup
-    cleanup(internet_socket, client_internet_socket);
+    cleanup(internet_socket, client_socket);
 
     OSCleanup();
 
@@ -190,11 +190,25 @@ socket_t initialization(void)
         }
         else
         {
+            // Allow address reuse
+            int reuse = 1;
+
+            if (setsockopt(
+                internet_socket,
+                SOL_SOCKET,
+                SO_REUSEADDR,
+                (const char *)&reuse,
+                sizeof(reuse)
+            ) == SOCKET_ERROR_VALUE)
+            {
+                report_socket_error("setsockopt");
+            }
+
             // Bind socket
             int bind_return = bind(
                 internet_socket,
                 iterator->ai_addr,
-                iterator->ai_addrlen
+                (int)iterator->ai_addrlen
             );
 
             if (bind_return == SOCKET_ERROR_VALUE)
@@ -290,7 +304,17 @@ int receive_all(socket_t socket, void *buffer, size_t length)
 
         if (received == 0)
         {
-            return 0;
+            if (total_received == 0)
+            {
+                return 0;
+            }
+
+            fprintf(
+                stderr,
+                "Client disconnected before sending all 4 bytes.\n"
+            );
+
+            return -1;
         }
 
         if (received == SOCKET_ERROR_VALUE)
@@ -299,7 +323,7 @@ int receive_all(socket_t socket, void *buffer, size_t length)
             return -1;
         }
 
-        total_received += received;
+        total_received += (size_t)received;
     }
 
     return 1;
@@ -320,13 +344,18 @@ int send_all(socket_t socket, const void *buffer, size_t length)
             0
         );
 
-        if (sent == SOCKET_ERROR_VALUE || sent == 0)
+        if (sent == SOCKET_ERROR_VALUE)
         {
             report_socket_error("send");
             return -1;
         }
 
-        total_sent += sent;
+        if (sent == 0)
+        {
+            return -1;
+        }
+
+        total_sent += (size_t)sent;
     }
 
     return 1;
@@ -364,7 +393,7 @@ int32_t generate_random_number(int32_t minimum, int32_t maximum)
 
 
 // Game execution
-void execution(socket_t internet_socket)
+void execution(socket_t client_socket)
 {
     // Generate secret number
     random_number = generate_random_number(
@@ -376,16 +405,14 @@ void execution(socket_t internet_socket)
     printf("           START!\n");
     printf("=================================\n");
 
-
     while (1)
     {
-        // Step 3.1: Receive integer from client
-
+        // Receive integer from client
         uint32_t network_guess;
         uint32_t host_guess;
 
         int number_of_bytes_received = receive_all(
-            internet_socket,
+            client_socket,
             &network_guess,
             sizeof(network_guess)
         );
@@ -401,9 +428,7 @@ void execution(socket_t internet_socket)
             break;
         }
 
-
-        // Step 3.2: Convert network-byte-order
-
+        // Convert network-byte-order
         host_guess = ntohl(network_guess);
 
         int32_t guess;
@@ -411,9 +436,7 @@ void execution(socket_t internet_socket)
 
         printf("Received guess: %" PRId32 "\n", guess);
 
-
-        // Step 3.3: Compare guess
-
+        // Compare guess
         int32_t result;
 
         if (guess < random_number)
@@ -428,25 +451,25 @@ void execution(socket_t internet_socket)
         }
         else
         {
-            printf("Correct! The number was %" PRId32 "\n",
-                   random_number);
+            printf(
+                "Correct! The number was %" PRId32 "\n",
+                random_number
+            );
 
             result = 0;
         }
 
-
-        // Step 3.4: Send result to client
-
+        // Send result to client
         uint32_t host_result = (uint32_t)result;
         uint32_t network_result = htonl(host_result);
 
-        int number_of_bytes_send = send_all(
-            internet_socket,
+        int number_of_bytes_sent = send_all(
+            client_socket,
             &network_result,
             sizeof(network_result)
         );
 
-        if (number_of_bytes_send == -1)
+        if (number_of_bytes_sent == -1)
         {
             break;
         }
@@ -463,11 +486,11 @@ void execution(socket_t internet_socket)
 // Cleanup
 void cleanup(
     socket_t internet_socket,
-    socket_t client_internet_socket
+    socket_t client_socket
 )
 {
     int shutdown_return = shutdown(
-        client_internet_socket,
+        client_socket,
         SHUTDOWN_BOTH
     );
 
@@ -476,7 +499,7 @@ void cleanup(
         report_socket_error("shutdown");
     }
 
-    CLOSE_SOCKET(client_internet_socket);
+    CLOSE_SOCKET(client_socket);
     CLOSE_SOCKET(internet_socket);
 
     printf("Server closed.\n");
@@ -487,13 +510,17 @@ void cleanup(
 void report_socket_error(const char *message)
 {
 #ifdef _WIN32
+
     fprintf(
         stderr,
         "%s: WSA error = %d\n",
         message,
         WSAGetLastError()
     );
+
 #else
+
     perror(message);
+
 #endif
 }
