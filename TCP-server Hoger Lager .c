@@ -5,6 +5,7 @@
 #include <string.h>
 #include <time.h>
 #include <limits.h>
+#include <errno.h>
 #include <signal.h>
 
 #ifdef _WIN32
@@ -21,33 +22,11 @@ typedef SOCKET socket_t;
 #define CLOSE_SOCKET closesocket
 #define INVALID_SOCKET_VALUE INVALID_SOCKET
 
-void OSInit(void)
-{
-    WSADATA wsaData;
-    int error = WSAStartup(MAKEWORD(2, 2), &wsaData);
-
-    if (error != 0)
-    {
-        fprintf(stderr, "WSAStartup error: %d\n", error);
-        exit(EXIT_FAILURE);
-    }
-}
-
-void OSCleanup(void)
-{
-    WSACleanup();
-}
-
-void report_socket_error(const char *message)
-{
-    fprintf(stderr, "%s: WSA error = %d\n",
-            message, WSAGetLastError());
-}
-
 #else
 
 #include <sys/types.h>
 #include <sys/socket.h>
+#include <sys/select.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -58,30 +37,108 @@ typedef int socket_t;
 #define CLOSE_SOCKET close
 #define INVALID_SOCKET_VALUE (-1)
 
-void OSInit(void)
-{
-    signal(SIGPIPE, SIG_IGN);
-}
-
-void OSCleanup(void)
-{
-}
-
-void report_socket_error(const char *message)
-{
-    perror(message);
-}
-
 #endif
 
 #define PORT "24042"
+#define MAX_CLIENTS (FD_SETSIZE - 1)
+#define MAX_HIGHSCORES 10
+#define INPUT_SIZE 64
 
-int32_t min_number;
-int32_t max_number;
-int32_t random_number;
+
+/* =========================================
+   STRUCTS
+   ========================================= */
+
+typedef struct
+{
+    socket_t socket;
+    int active;
+
+    int32_t secret_number;
+    uint32_t attempts;
+
+    char input[INPUT_SIZE];
+    size_t input_length;
+
+    int overflow;
+    int skip_lf;
+
+    struct sockaddr_storage address;
+    socklen_t address_length;
+
+} Client;
 
 
-int send_all(socket_t client_socket,
+typedef struct
+{
+    char ip[NI_MAXHOST];
+    char port[NI_MAXSERV];
+
+    uint32_t attempts;
+
+} HighScore;
+
+
+typedef struct
+{
+    int32_t min_number;
+    int32_t max_number;
+
+} GameConfig;
+
+
+/* =========================================
+   INITIALISATIE
+   ========================================= */
+
+void OSInit(void)
+{
+#ifdef _WIN32
+
+    WSADATA wsaData;
+
+    if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0)
+    {
+        fprintf(stderr, "WSAStartup failed.\n");
+        exit(EXIT_FAILURE);
+    }
+
+#else
+
+    signal(SIGPIPE, SIG_IGN);
+
+#endif
+}
+
+
+void OSCleanup(void)
+{
+#ifdef _WIN32
+    WSACleanup();
+#endif
+}
+
+
+void report_socket_error(const char *message)
+{
+#ifdef _WIN32
+
+    fprintf(stderr, "%s: %d\n",
+            message, WSAGetLastError());
+
+#else
+
+    perror(message);
+
+#endif
+}
+
+
+/* =========================================
+   DATA VERSTUREN
+   ========================================= */
+
+int send_all(socket_t socket,
              const char *data,
              size_t length)
 {
@@ -89,10 +146,12 @@ int send_all(socket_t client_socket,
 
     while (total < length)
     {
-        int sent = send(client_socket,
-                        data + total,
-                        (int)(length - total),
-                        0);
+        int sent = send(
+            socket,
+            data + total,
+            (int)(length - total),
+            0
+        );
 
         if (sent <= 0)
         {
@@ -100,82 +159,36 @@ int send_all(socket_t client_socket,
             return -1;
         }
 
-        total += sent;
+        total += (size_t)sent;
     }
 
     return 0;
 }
 
 
-/* Ontvang een ASCII-getal */
-int receive_guess(socket_t client_socket, int32_t *guess)
+/* =========================================
+   GETAL GENEREREN
+   ========================================= */
+
+int32_t generate_random_number(const GameConfig *config)
 {
-    char buffer[32];
-    int i = 0;
-    char c;
+    uint64_t range =
+        (uint64_t)(
+            (int64_t)config->max_number -
+            (int64_t)config->min_number
+        ) + 1;
 
-    while (i < (int)sizeof(buffer) - 1)
-    {
-        int received = recv(client_socket, &c, 1, 0);
-
-        if (received <= 0)
-        {
-            if (received == 0)
-                printf("Client disconnected.\n");
-            else
-                report_socket_error("recv");
-
-            return 0;
-        }
-
-        if ((c == '\r' || c == '\n') && i == 0)
-            continue;
-
-        if (c == '\r' || c == '\n')
-            break;
-
-        buffer[i++] = c;
-    }
-
-    buffer[i] = '\0';
-
-    if (i == 0)
-        return -1;
-
-    char *endptr;
-    long value = strtol(buffer, &endptr, 10);
-
-    if (endptr == buffer ||
-        *endptr != '\0' ||
-        value < INT32_MIN ||
-        value > INT32_MAX)
-    {
-        printf("Invalid guess: %s\n", buffer);
-        return -1;
-    }
-
-    *guess = (int32_t)value;
-
-    printf("Received guess: %" PRId32 "\n", *guess);
-
-    return 1;
+    return (int32_t)(
+        (int64_t)config->min_number +
+        (int64_t)((uint64_t)rand() % range)
+    );
 }
 
 
-/* Genereer een nieuw geheim getal */
-void generate_random_number(void)
-{
-    int64_t range = (int64_t)max_number -
-                    (int64_t)min_number + 1;
+/* =========================================
+   SERVER INITIALISEREN
+   ========================================= */
 
-    random_number = min_number +
-                    (int32_t)((uint64_t)rand() % range);
-
-    printf("\nNieuw geheim getal gegenereerd!\n");
-}
-
-
-/* Start de server */
 socket_t initialization(void)
 {
     struct addrinfo hints;
@@ -191,11 +204,16 @@ socket_t initialization(void)
     hints.ai_protocol = IPPROTO_TCP;
     hints.ai_flags = AI_PASSIVE;
 
-    int error = getaddrinfo(NULL, PORT, &hints, &result);
+    int error = getaddrinfo(
+        NULL,
+        PORT,
+        &hints,
+        &result
+    );
 
     if (error != 0)
     {
-        fprintf(stderr, "getaddrinfo failed: %d\n", error);
+        fprintf(stderr, "getaddrinfo failed.\n");
         return INVALID_SOCKET_VALUE;
     }
 
@@ -212,10 +230,24 @@ socket_t initialization(void)
         if (server_socket == INVALID_SOCKET_VALUE)
             continue;
 
-        if (bind(server_socket,
-                 iterator->ai_addr,
-                 (int)iterator->ai_addrlen) == 0)
+        int reuse = 1;
+
+        setsockopt(
+            server_socket,
+            SOL_SOCKET,
+            SO_REUSEADDR,
+            (const char *)&reuse,
+            sizeof(reuse)
+        );
+
+        if (bind(
+            server_socket,
+            iterator->ai_addr,
+            (int)iterator->ai_addrlen
+        ) == 0)
+        {
             break;
+        }
 
         CLOSE_SOCKET(server_socket);
         server_socket = INVALID_SOCKET_VALUE;
@@ -229,140 +261,553 @@ socket_t initialization(void)
         return INVALID_SOCKET_VALUE;
     }
 
-    if (listen(server_socket, 1) == SOCKET_ERROR)
+    if (listen(server_socket, SOMAXCONN) == SOCKET_ERROR)
     {
         report_socket_error("listen");
         CLOSE_SOCKET(server_socket);
         return INVALID_SOCKET_VALUE;
     }
 
-    printf("Server listening on port %s...\n", PORT);
+    printf("\nServer listening on port %s...\n", PORT);
 
     return server_socket;
 }
 
 
-/* Wacht op een client */
-socket_t connection(socket_t server_socket)
+/* =========================================
+   CLIENT TOEVOEGEN
+   ========================================= */
+
+int add_client(socket_t server_socket,
+               Client clients[],
+               const GameConfig *config)
 {
+    struct sockaddr_storage address;
+
+    socklen_t address_length = sizeof(address);
+
     socket_t client_socket = accept(
         server_socket,
-        NULL,
-        NULL
+        (struct sockaddr *)&address,
+        &address_length
     );
 
     if (client_socket == INVALID_SOCKET_VALUE)
     {
         report_socket_error("accept");
-        return INVALID_SOCKET_VALUE;
+        return -1;
     }
 
-    printf("Client connected!\n");
+    int index = -1;
 
-    return client_socket;
+    for (int i = 0; i < MAX_CLIENTS; i++)
+    {
+        if (!clients[i].active)
+        {
+            index = i;
+            break;
+        }
+    }
+
+    if (index == -1)
+    {
+        printf("Maximum number of clients reached.\n");
+        CLOSE_SOCKET(client_socket);
+        return -1;
+    }
+
+    Client *client = &clients[index];
+
+    memset(client, 0, sizeof(Client));
+
+    client->socket = client_socket;
+    client->active = 1;
+
+    client->address = address;
+    client->address_length = address_length;
+
+    client->secret_number =
+        generate_random_number(config);
+
+    printf("\nClient connected! Slot: %d\n", index);
+
+    printf("Nieuw geheim getal toegewezen.\n");
+
+    return index;
 }
 
 
-/* Speel het spel */
-void execution(socket_t client_socket)
+/* =========================================
+   CLIENT VERWIJDEREN
+   ========================================= */
+
+void remove_client(Client *client)
 {
-    while (1)
+    if (!client->active)
+        return;
+
+    CLOSE_SOCKET(client->socket);
+
+    client->socket = INVALID_SOCKET_VALUE;
+    client->active = 0;
+
+    printf("Client disconnected.\n");
+}
+
+
+/* =========================================
+   IP EN POORT OPVRAGEN
+   ========================================= */
+
+void get_client_address(const Client *client,
+                        char *ip,
+                        size_t ip_size,
+                        char *port,
+                        size_t port_size)
+{
+    int error = getnameinfo(
+        (const struct sockaddr *)&client->address,
+        client->address_length,
+        ip,
+        (socklen_t)ip_size,
+        port,
+        (socklen_t)port_size,
+        NI_NUMERICHOST | NI_NUMERICSERV
+    );
+
+    if (error != 0)
     {
-        int32_t guess;
+        snprintf(ip, ip_size, "Unknown");
+        snprintf(port, port_size, "Unknown");
+    }
+}
 
-        printf("\nWachten op een gok...\n");
 
-        int status = receive_guess(client_socket, &guess);
+/* =========================================
+   HIGH-SCORE TOEVOEGEN
+   ========================================= */
 
-        if (status == 0)
+void add_highscore(HighScore scores[],
+                   const Client *client)
+{
+    HighScore new_score;
+
+    memset(&new_score, 0, sizeof(new_score));
+
+    get_client_address(
+        client,
+        new_score.ip,
+        sizeof(new_score.ip),
+        new_score.port,
+        sizeof(new_score.port)
+    );
+
+    new_score.attempts = client->attempts;
+
+    int position = MAX_HIGHSCORES;
+
+    for (int i = 0; i < MAX_HIGHSCORES; i++)
+    {
+        if (scores[i].attempts == 0 ||
+            new_score.attempts < scores[i].attempts)
+        {
+            position = i;
             break;
+        }
+    }
 
-        if (status < 0)
+    if (position == MAX_HIGHSCORES)
+        return;
+
+    for (int i = MAX_HIGHSCORES - 1;
+         i > position;
+         i--)
+    {
+        scores[i] = scores[i - 1];
+    }
+
+    scores[position] = new_score;
+}
+
+
+/* =========================================
+   HIGH-SCORE WEERGEVEN
+   ========================================= */
+
+void print_highscores(const HighScore scores[])
+{
+    printf("\n========== HIGH-SCORE ==========\n");
+
+    printf("%-5s %-20s %-10s %-10s\n",
+           "Rank",
+           "IP",
+           "Port",
+           "Pogingen");
+
+    for (int i = 0; i < MAX_HIGHSCORES; i++)
+    {
+        if (scores[i].attempts == 0)
             continue;
 
-        int32_t response;
+        printf("%-5d %-20s %-10s %-10" PRIu32 "\n",
+               i + 1,
+               scores[i].ip,
+               scores[i].port,
+               scores[i].attempts);
+    }
 
-        if (guess < random_number)
+    printf("================================\n");
+}
+
+
+/* =========================================
+   GOK VERWERKEN
+   ========================================= */
+
+int process_guess(Client *client,
+                  HighScore scores[],
+                  const GameConfig *config)
+{
+    char *input = client->input;
+
+    input[client->input_length] = '\0';
+
+    printf("Received guess: %s\n", input);
+
+    if (strcmp(input, "STOP") == 0)
+    {
+        printf("STOP received!\n");
+        return 0;
+    }
+
+    errno = 0;
+
+    char *endptr;
+
+    long value = strtol(input, &endptr, 10);
+
+    if (errno == ERANGE ||
+        endptr == input ||
+        *endptr != '\0' ||
+        value < INT32_MIN ||
+        value > INT32_MAX)
+    {
+        printf("Invalid guess: %s\n", input);
+        return 1;
+    }
+
+    int32_t guess = (int32_t)value;
+
+    client->attempts++;
+
+    int32_t response;
+
+    if (guess < client->secret_number)
+    {
+        response = 1;
+        printf("Hoger!\n");
+    }
+    else if (guess > client->secret_number)
+    {
+        response = -1;
+        printf("Lager!\n");
+    }
+    else
+    {
+        response = 0;
+
+        printf("Correct! Client heeft gewonnen!\n");
+
+        add_highscore(scores, client);
+
+        print_highscores(scores);
+
+        client->secret_number =
+            generate_random_number(config);
+
+        client->attempts = 0;
+
+        printf("Nieuw spel gestart voor deze client.\n");
+    }
+
+    char message[16];
+
+    int length = snprintf(
+        message,
+        sizeof(message),
+        "%" PRId32 "\r\n",
+        response
+    );
+
+    if (length < 0 ||
+        send_all(
+            client->socket,
+            message,
+            (size_t)length
+        ) < 0)
+    {
+        return 0;
+    }
+
+    return 1;
+}
+
+
+/* =========================================
+   ONTVANGEN DATA VERWERKEN
+   ========================================= */
+
+int process_received_data(Client *client,
+                          const char *data,
+                          int length,
+                          HighScore scores[],
+                          const GameConfig *config)
+{
+    for (int i = 0; i < length; i++)
+    {
+        char c = data[i];
+
+        /*
+           CRLF: de LF na een CR overslaan.
+        */
+
+        if (client->skip_lf)
         {
-            response = 1;
-            printf("Hoger!\n");
+            client->skip_lf = 0;
+
+            if (c == '\n')
+                continue;
         }
-        else if (guess > random_number)
+
+        /*
+           Zowel CR als LF is een regeleinde.
+        */
+
+        if (c == '\r' || c == '\n')
         {
-            response = -1;
-            printf("Lager!\n");
+            if (c == '\r')
+                client->skip_lf = 1;
+
+            if (client->overflow)
+            {
+                printf("Input too long. Ignored.\n");
+
+                client->overflow = 0;
+                client->input_length = 0;
+
+                continue;
+            }
+
+            if (client->input_length == 0)
+                continue;
+
+            int result = process_guess(
+                client,
+                scores,
+                config
+            );
+
+            client->input_length = 0;
+
+            if (result == 0)
+                return 0;
         }
         else
         {
-            response = 0;
-            printf("Correct! Je hebt het getal geraden!\n");
+            if (client->overflow)
+                continue;
+
+            if (client->input_length >= INPUT_SIZE - 1)
+            {
+                client->overflow = 1;
+                continue;
+            }
+
+            client->input[client->input_length++] = c;
+        }
+    }
+
+    return 1;
+}
+
+
+/* =========================================
+   SELECT SERVER
+   ========================================= */
+
+void execution(socket_t server_socket,
+               Client clients[],
+               HighScore scores[],
+               const GameConfig *config)
+{
+    fd_set readfds;
+
+    while (1)
+    {
+        FD_ZERO(&readfds);
+
+        FD_SET(server_socket, &readfds);
+
+#ifndef _WIN32
+        socket_t max_socket = server_socket;
+#endif
+
+        /*
+           Alle actieve clients toevoegen
+           aan de read file descriptor set.
+        */
+
+        for (int i = 0; i < MAX_CLIENTS; i++)
+        {
+            if (!clients[i].active)
+                continue;
+
+            FD_SET(clients[i].socket, &readfds);
+
+#ifndef _WIN32
+            if (clients[i].socket > max_socket)
+                max_socket = clients[i].socket;
+#endif
         }
 
-        char message[16];
+        printf("\nWachten op activiteit...\n");
 
-        int length = snprintf(
-            message,
-            sizeof(message),
-            "%" PRId32 "\r\n",
-            response
+        /*
+           Wachten tot een socket klaar is
+           om gelezen te worden.
+        */
+
+        int activity = select(
+#ifdef _WIN32
+            0,
+#else
+            max_socket + 1,
+#endif
+            &readfds,
+            NULL,
+            NULL,
+            NULL
         );
 
-        if (send_all(client_socket, message, (size_t)length) < 0)
-            break;
-
-        if (response == 0)
+        if (activity == SOCKET_ERROR)
         {
-            char answer[16];
+            report_socket_error("select");
+            break;
+        }
 
-            printf("\nWil je opnieuw spelen? (j/n): ");
+        /*
+           Nieuwe client controleren.
+        */
 
-            if (fgets(answer, sizeof(answer), stdin) == NULL)
-                break;
+        if (FD_ISSET(server_socket, &readfds))
+        {
+            add_client(
+                server_socket,
+                clients,
+                config
+            );
+        }
 
-            if (answer[0] == 'j' || answer[0] == 'J')
+        /*
+           Bestaande clients controleren.
+        */
+
+        for (int i = 0; i < MAX_CLIENTS; i++)
+        {
+            Client *client = &clients[i];
+
+            if (!client->active)
+                continue;
+
+            if (!FD_ISSET(client->socket, &readfds))
+                continue;
+
+            char buffer[512];
+
+            int received = recv(
+                client->socket,
+                buffer,
+                sizeof(buffer),
+                0
+            );
+
+            if (received <= 0)
             {
-                generate_random_number();
-                printf("Nieuw spel gestart!\n");
+                if (received < 0)
+                    report_socket_error("recv");
+
+                remove_client(client);
+                continue;
             }
-            else
+
+            printf(
+                "Data ontvangen van client %d: %d bytes\n",
+                i,
+                received
+            );
+
+            int result = process_received_data(
+                client,
+                buffer,
+                received,
+                scores,
+                config
+            );
+
+            if (result == 0)
             {
-                printf("Bedankt voor het spelen!\n");
-                break;
+                remove_client(client);
             }
         }
     }
 }
 
 
-/* Sluit sockets */
-void cleanup(socket_t client_socket, socket_t server_socket)
+/* =========================================
+   CLEANUP
+   ========================================= */
+
+void cleanup(socket_t server_socket,
+             Client clients[])
 {
-    if (client_socket != INVALID_SOCKET_VALUE)
-        CLOSE_SOCKET(client_socket);
+    for (int i = 0; i < MAX_CLIENTS; i++)
+    {
+        if (clients[i].active)
+            remove_client(&clients[i]);
+    }
 
     if (server_socket != INVALID_SOCKET_VALUE)
         CLOSE_SOCKET(server_socket);
 
-    printf("Server closed.\n");
+    printf("\nServer closed.\n");
 }
 
 
-/* Hoofdprogramma */
+/* =========================================
+   MAIN
+   ========================================= */
+
 int main(void)
 {
     socket_t server_socket;
-    socket_t client_socket = INVALID_SOCKET_VALUE;
+
+    Client clients[MAX_CLIENTS] = {0};
+
+    HighScore scores[MAX_HIGHSCORES] = {0};
+
+    GameConfig config;
 
     OSInit();
+
     srand((unsigned int)time(NULL));
 
     printf("=================================\n");
-    printf("           START!\n");
+    printf("       MULTI-CLIENT SERVER\n");
     printf("=================================\n");
 
     printf("Geef het minimum getal: ");
 
-    if (scanf("%" SCNd32, &min_number) != 1)
+    if (scanf("%" SCNd32, &config.min_number) != 1)
     {
         printf("Ongeldige invoer.\n");
         OSCleanup();
@@ -371,21 +816,23 @@ int main(void)
 
     printf("Geef het maximum getal: ");
 
-    if (scanf("%" SCNd32, &max_number) != 1 ||
-        min_number >= max_number)
+    if (scanf("%" SCNd32, &config.max_number) != 1 ||
+        config.min_number >= config.max_number)
     {
         printf("Ongeldige minimum- of maximumwaarde.\n");
         OSCleanup();
         return EXIT_FAILURE;
     }
 
-    /* Verwijder de resterende newline van scanf */
+    /*
+       Resterende invoer van scanf verwijderen.
+    */
+
     int ch;
+
     while ((ch = getchar()) != '\n' && ch != EOF)
     {
     }
-
-    generate_random_number();
 
     server_socket = initialization();
 
@@ -395,12 +842,14 @@ int main(void)
         return EXIT_FAILURE;
     }
 
-    client_socket = connection(server_socket);
+    execution(
+        server_socket,
+        clients,
+        scores,
+        &config
+    );
 
-    if (client_socket != INVALID_SOCKET_VALUE)
-        execution(client_socket);
-
-    cleanup(client_socket, server_socket);
+    cleanup(server_socket, clients);
 
     OSCleanup();
 
